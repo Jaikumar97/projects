@@ -1,0 +1,154 @@
+name: Deploy to Staging
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Docker image tag to deploy'
+        required: false
+
+env:
+  AWS_REGION: us-east-1
+  ENVIRONMENT: staging
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: 1.5.0
+
+      - name: Get Docker image URI
+        id: image
+        run: |
+          if [ -z "${{ github.event.inputs.image_tag }}" ]; then
+            IMAGE_TAG=${{ github.sha }}
+          else
+            IMAGE_TAG=${{ github.event.inputs.image_tag }}
+          fi
+          echo "uri=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${IMAGE_TAG}" >> $GITHUB_OUTPUT
+          echo "tag=${IMAGE_TAG}" >> $GITHUB_OUTPUT
+
+      - name: Verify Docker image exists in ECR
+        run: |
+          aws ecr describe-images \
+            --repository-name aws-devops/microservice \
+            --image-ids imageTag=${{ steps.image.outputs.tag }} \
+            --region ${{ env.AWS_REGION }} || exit 1
+
+      - name: Terraform Init
+        working-directory: ./terraform
+        run: |
+          terraform init \
+            -backend-config=backend-config/staging-backend.hcl \
+            -upgrade
+
+      - name: Terraform Plan
+        working-directory: ./terraform
+        run: |
+          terraform plan \
+            -var-file=environments/staging.tfvars \
+            -out=tfplan
+
+      - name: Terraform Apply
+        working-directory: ./terraform
+        run: |
+          terraform apply \
+            -auto-approve \
+            -var-file=environments/staging.tfvars \
+            tfplan
+
+      - name: Get ALB DNS
+        id: alb
+        working-directory: ./terraform
+        run: |
+          alb_dns=$(terraform output -raw alb_dns_name)
+          echo "dns=${alb_dns}" >> $GITHUB_OUTPUT
+          echo "url=http://${alb_dns}" >> $GITHUB_OUTPUT
+
+      - name: Update ECS service
+        run: |
+          CLUSTER_NAME=$(aws ecs list-clusters \
+            --region ${{ env.AWS_REGION }} \
+            --query 'clusterArns[0]' \
+            --output text | xargs basename)
+          
+          SERVICE_NAME="aws-devops-${ENVIRONMENT}-service"
+          
+          aws ecs update-service \
+            --cluster ${CLUSTER_NAME} \
+            --service ${SERVICE_NAME} \
+            --force-new-deployment \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Wait for ECS service to stabilize
+        run: |
+          CLUSTER_NAME=$(aws ecs list-clusters \
+            --region ${{ env.AWS_REGION }} \
+            --query 'clusterArns[0]' \
+            --output text | xargs basename)
+          
+          SERVICE_NAME="aws-devops-${ENVIRONMENT}-service"
+          
+          aws ecs wait services-stable \
+            --cluster ${CLUSTER_NAME} \
+            --services ${SERVICE_NAME} \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Run smoke tests
+        run: |
+          ALB_URL="${{ steps.alb.outputs.url }}"
+          
+          echo "Testing application endpoints..."
+          curl -f "${ALB_URL}/" || exit 1
+          curl -f "${ALB_URL}/health" || exit 1
+          curl -f "${ALB_URL}/api/v1/info" || exit 1
+          curl -f "${ALB_URL}/api/v1/status" || exit 1
+          
+          echo "✓ All smoke tests passed"
+
+      - name: Post deployment summary
+        if: always()
+        run: |
+          cat << EOF
+          ## Staging Deployment Complete
+          - **Environment**: ${{ env.ENVIRONMENT }}
+          - **Image Tag**: ${{ steps.image.outputs.tag }}
+          - **Application URL**: ${{ steps.alb.outputs.url }}
+          - **Status**: ${{ job.status }}
+          - **Commit**: ${{ github.sha }}
+          EOF
+
+      - name: Notify deployment
+        uses: actions/github-script@v6
+        with:
+          script: |
+            github.rest.deployments.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: context.sha,
+              environment: '${{ env.ENVIRONMENT }}',
+              description: 'Deployment to staging',
+              auto_merge: false,
+              required_contexts: []
+            });

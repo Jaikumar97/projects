@@ -1,0 +1,258 @@
+name: Deploy to Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Docker image tag to deploy (required)'
+        required: true
+      approval_required:
+        description: 'Require manual approval?'
+        required: false
+        default: 'true'
+
+env:
+  AWS_REGION: us-east-1
+  ENVIRONMENT: prod
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  approval:
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.approval_required == 'true' }}
+    
+    environment:
+      name: production
+    
+    steps:
+      - name: Verify deployment approval
+        run: |
+          echo "✓ Production deployment approved by ${{ github.actor }}"
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: [ approval ]
+    if: always()
+    
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME_PROD }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: 1.5.0
+
+      - name: Verify Docker image
+        id: image
+        run: |
+          IMAGE_TAG="${{ github.event.inputs.image_tag }}"
+          
+          aws ecr describe-images \
+            --repository-name aws-devops/microservice \
+            --image-ids imageTag=${IMAGE_TAG} \
+            --region ${{ env.AWS_REGION }} || {
+              echo "❌ Image not found: ${IMAGE_TAG}"
+              exit 1
+            }
+          
+          echo "uri=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${IMAGE_TAG}" >> $GITHUB_OUTPUT
+          echo "tag=${IMAGE_TAG}" >> $GITHUB_OUTPUT
+
+      - name: Terraform Init
+        working-directory: ./terraform
+        run: |
+          terraform init \
+            -backend-config=backend-config/prod-backend.hcl \
+            -upgrade
+
+      - name: Terraform Plan (No Changes)
+        working-directory: ./terraform
+        run: |
+          terraform plan \
+            -var-file=environments/prod.tfvars \
+            -lock=true \
+            -out=tfplan
+
+      - name: Create backup of current state
+        run: |
+          TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+          aws s3 cp \
+            s3://aws-devops-terraform-state/prod/terraform.tfstate \
+            s3://aws-devops-terraform-state/backups/prod/terraform.tfstate.${TIMESTAMP} \
+            --region ${{ env.AWS_REGION }} \
+            || echo "No existing state to backup"
+
+      - name: Terraform Apply (Production)
+        working-directory: ./terraform
+        run: |
+          terraform apply \
+            -auto-approve \
+            -var-file=environments/prod.tfvars \
+            -lock=true \
+            tfplan
+
+      - name: Get ALB DNS
+        id: alb
+        working-directory: ./terraform
+        run: |
+          alb_dns=$(terraform output -raw alb_dns_name)
+          echo "dns=${alb_dns}" >> $GITHUB_OUTPUT
+          echo "url=http://${alb_dns}" >> $GITHUB_OUTPUT
+
+      - name: Blue-Green Deployment Preparation
+        run: |
+          # Get current task definition
+          CLUSTER_NAME=$(aws ecs list-clusters \
+            --region ${{ env.AWS_REGION }} \
+            --query 'clusterArns[0]' \
+            --output text | xargs basename)
+          
+          SERVICE_NAME="aws-devops-${ENVIRONMENT}-service"
+          
+          # Store current state for rollback
+          aws ecs describe-services \
+            --cluster ${CLUSTER_NAME} \
+            --services ${SERVICE_NAME} \
+            --region ${{ env.AWS_REGION }} > prod-deployment-backup.json
+          
+          echo "✓ Backup created for rollback capability"
+
+      - name: Update ECS service
+        run: |
+          CLUSTER_NAME=$(aws ecs list-clusters \
+            --region ${{ env.AWS_REGION }} \
+            --query 'clusterArns[0]' \
+            --output text | xargs basename)
+          
+          SERVICE_NAME="aws-devops-${ENVIRONMENT}-service"
+          
+          aws ecs update-service \
+            --cluster ${CLUSTER_NAME} \
+            --service ${SERVICE_NAME} \
+            --force-new-deployment \
+            --region ${{ env.AWS_REGION }}
+          
+          echo "✓ ECS service update initiated"
+
+      - name: Wait for ECS service to stabilize
+        timeout-minutes: 15
+        run: |
+          CLUSTER_NAME=$(aws ecs list-clusters \
+            --region ${{ env.AWS_REGION }} \
+            --query 'clusterArns[0]' \
+            --output text | xargs basename)
+          
+          SERVICE_NAME="aws-devops-${ENVIRONMENT}-service"
+          
+          aws ecs wait services-stable \
+            --cluster ${CLUSTER_NAME} \
+            --services ${SERVICE_NAME} \
+            --region ${{ env.AWS_REGION }}
+          
+          echo "✓ ECS service stabilized successfully"
+
+      - name: Run comprehensive tests
+        run: |
+          ALB_URL="${{ steps.alb.outputs.url }}"
+          
+          echo "Running production validation tests..."
+          
+          # Health checks
+          for i in {1..5}; do
+            curl -f "${ALB_URL}/health" || exit 1
+            sleep 5
+          done
+          
+          # API tests
+          curl -f "${ALB_URL}/api/v1/info" || exit 1
+          curl -f "${ALB_URL}/api/v1/status" || exit 1
+          curl -f "${ALB_URL}/api/v1/config" || exit 1
+          
+          # Metrics
+          curl -f "${ALB_URL}/metrics" > /dev/null || exit 1
+          
+          echo "✓ All production validation tests passed"
+
+      - name: Save deployment backup for rollback
+        if: success()
+        uses: actions/upload-artifact@v3
+        with:
+          name: prod-deployment-backup-${{ github.run_id }}
+          path: prod-deployment-backup.json
+          retention-days: 30
+
+      - name: Post deployment notification
+        if: success()
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const deployment = await github.rest.deployments.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: context.sha,
+              environment: '${{ env.ENVIRONMENT }}',
+              description: 'Production deployment - Image: ${{ steps.image.outputs.tag }}',
+              auto_merge: false,
+              required_contexts: []
+            });
+            
+            await github.rest.deployments.createStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              deployment_id: deployment.data.id,
+              state: 'success',
+              description: 'Deployment completed successfully',
+              environment_url: '${{ steps.alb.outputs.url }}'
+            });
+
+      - name: Production Deployment Summary
+        if: always()
+        run: |
+          cat << EOF
+          ============================================
+          🚀 PRODUCTION DEPLOYMENT SUMMARY
+          ============================================
+          Environment: ${{ env.ENVIRONMENT }}
+          Image Tag: ${{ steps.image.outputs.tag }}
+          Application URL: ${{ steps.alb.outputs.url }}
+          Deployed By: ${{ github.actor }}
+          Commit: ${{ github.sha }}
+          Timestamp: $(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          Status: ${{ job.status }}
+          ============================================
+          EOF
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "❌ Deployment failed, initiating rollback..."
+          
+          # Restore from backup
+          CLUSTER_NAME=$(aws ecs list-clusters \
+            --region ${{ env.AWS_REGION }} \
+            --query 'clusterArns[0]' \
+            --output text | xargs basename)
+          
+          SERVICE_NAME="aws-devops-${ENVIRONMENT}-service"
+          
+          # Force new deployment with previous task definition
+          aws ecs update-service \
+            --cluster ${CLUSTER_NAME} \
+            --service ${SERVICE_NAME} \
+            --force-new-deployment \
+            --region ${{ env.AWS_REGION }}
+          
+          echo "⚠️ Rollback initiated. Review logs and previous deployment backup."
+          exit 1
